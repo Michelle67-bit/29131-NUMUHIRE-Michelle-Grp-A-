@@ -1,8 +1,8 @@
 -- ===========================================
--- PACKAGE : report_pkg
--- Purpose : tuition (R10), student transcript and course report
+-- PACKAGE : report_pkg   (Assignment 5 package + audit_report)
+-- Purpose : tuition, student transcript, course report and audit report
 -- Public  : tuition_for_credits, tuition_for_student,
---           student_transcript, course_report
+--           student_transcript, course_report, audit_report
 -- Author  : NUMUHIRE Michelle | ID: 29131
 -- ===========================================
 CREATE OR REPLACE PACKAGE report_pkg
@@ -11,6 +11,7 @@ IS
   FUNCTION tuition_for_student (p_student_id IN NUMBER) RETURN NUMBER;
   PROCEDURE student_transcript (p_student_id IN NUMBER);
   PROCEDURE course_report (p_department IN VARCHAR2 DEFAULT NULL);
+  PROCEDURE audit_report (p_since IN TIMESTAMP DEFAULT TRUNC(SYSTIMESTAMP));
 END report_pkg;
 /
 
@@ -168,26 +169,72 @@ IS
                          ' | A=' || t_a || ' B=' || t_b || ' C=' || t_c ||
                          ' D=' || t_d || ' F=' || t_f);
   END course_report;
+
+  -- -----------------------------------------------------------
+  -- audit_report | IN p_since TIMESTAMP DEFAULT TRUNC(SYSTIMESTAMP)
+  -- Explicit outer cursor over the distinct enrollments that have audit
+  -- rows since p_since; inner cursor with a parameter (cursor FOR loop)
+  -- over their audit rows in the order they happened. Rule: R7
+  -- -----------------------------------------------------------
+  PROCEDURE audit_report (p_since IN TIMESTAMP DEFAULT TRUNC(SYSTIMESTAMP))
+  IS
+    CURSOR c_enr IS
+      SELECT enrollment_id, MAX(student_id) AS student_id, MAX(course_id) AS course_id
+      FROM   enrollment_audit
+      WHERE  changed_at >= p_since
+      GROUP  BY enrollment_id
+      ORDER  BY enrollment_id;
+
+    CURSOR c_aud (p_enrollment_id enrollment_audit.enrollment_id%TYPE) IS
+      SELECT action, old_status, new_status, old_score, new_score,
+             old_grade, new_grade, changed_by, changed_at
+      FROM   enrollment_audit
+      WHERE  enrollment_id = p_enrollment_id
+      AND    changed_at   >= p_since
+      ORDER  BY audit_id;
+
+    v_enr      c_enr%ROWTYPE;
+    v_code     courses.course_code%TYPE;
+    v_inserts  NUMBER := 0;
+    v_updates  NUMBER := 0;
+    v_deletes  NUMBER := 0;
+  BEGIN
+    DBMS_OUTPUT.PUT_LINE('=== AUDIT REPORT since ' || TO_CHAR(p_since, 'YYYY-MM-DD HH24:MI:SS') || ' ===');
+
+    OPEN c_enr;
+    LOOP
+      FETCH c_enr INTO v_enr;
+      EXIT WHEN c_enr%NOTFOUND;
+
+      BEGIN
+        SELECT course_code INTO v_code FROM courses WHERE course_id = v_enr.course_id;
+      EXCEPTION
+        WHEN NO_DATA_FOUND THEN v_code := '?';
+      END;
+
+      DBMS_OUTPUT.PUT_LINE('Enrollment ' || v_enr.enrollment_id || ' | ' ||
+                           reg_util_pkg.student_name(v_enr.student_id) || ' | ' || v_code);
+
+      FOR r IN c_aud(v_enr.enrollment_id) LOOP
+        DBMS_OUTPUT.PUT_LINE(r.action ||
+          ' | status ' || NVL(r.old_status, '-') || ' -> ' || NVL(r.new_status, '-') ||
+          ' | score '  || NVL(TO_CHAR(r.old_score), '-') || ' -> ' || NVL(TO_CHAR(r.new_score), '-') ||
+          ' | grade '  || NVL(r.old_grade, '-') || ' -> ' || NVL(r.new_grade, '-') ||
+          ' | by ' || r.changed_by || ' at ' || TO_CHAR(r.changed_at, 'HH24:MI:SS'));
+
+        CASE r.action
+          WHEN 'I' THEN v_inserts := v_inserts + 1;
+          WHEN 'U' THEN v_updates := v_updates + 1;
+          WHEN 'D' THEN v_deletes := v_deletes + 1;
+        END CASE;
+      END LOOP;
+    END LOOP;
+    CLOSE c_enr;
+
+    DBMS_OUTPUT.PUT_LINE('--- Reported: ' || v_inserts || ' insert(s), ' ||
+                         v_updates || ' update(s), ' || v_deletes || ' delete(s) ---');
+  END audit_report;
 END report_pkg;
 /
 
 SHOW ERRORS
-
--- Tuition from SQL for students 1001-1010 (compare with the Phase 0 baseline)
-SELECT s.student_id,
-       reg_util_pkg.student_name(s.student_id)       AS full_name,
-       report_pkg.tuition_for_student(s.student_id)  AS tuition_rwf,
-       reg_util_pkg.format_rwf(report_pkg.tuition_for_student(s.student_id)) AS tuition_text
-FROM   students s
-WHERE  s.student_id BETWEEN 1001 AND 1010
-ORDER  BY s.student_id;
-
--- Demonstrations
-SET SERVEROUTPUT ON SIZE UNLIMITED
-BEGIN
-  report_pkg.student_transcript(1001);
-  report_pkg.course_report('Computer Science');          -- positional
-  report_pkg.course_report(p_department => 'English');   -- named
-  report_pkg.course_report;                              -- all departments
-END;
-/
